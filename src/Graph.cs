@@ -5,6 +5,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Windows.Forms;
 using System.Linq;
+using System.Runtime.InteropServices;
 static class UI {
  public static Color Hex(string v){return ColorTranslator.FromHtml("#"+v);}
  public static readonly Color bg=Hex("171819"),top=Hex("202123"),side=Hex("212224"),dark=Hex("18191B"),bar=Hex("242527"),cell=Hex("2D2E31"),edge=Hex("414245"),line=Hex("393A3C"),text=Hex("F1F1F1"),dim=Hex("A7A9AE"),orange=Hex("FF903E"),warm=Hex("FFC18C"),run=Hex("412F23"),rim=Hex("89552D"),green=Hex("74D7AD");
@@ -13,7 +14,20 @@ static class UI {
  public static void About(Form owner){
  MessageBox.Show(owner,"GRAPHITE\nControl for grandMA2\nv2.13\n\nDeveloped by MiR©",Lang.T("О программе","About"),MessageBoxButtons.OK,MessageBoxIcon.Information);
  }
+ [DllImport("dwmapi.dll")]
+ static extern int DwmSetWindowAttribute(IntPtr hwnd,int attribute,ref int value,int size);
+ static void StyleCaption(Form f){
+ if(SystemInformation.HighContrast || Environment.OSVersion.Version.Major<6)return;
+ const int DarkMode=20,CaptionColor=35,TextColor=36;
+ int darkMode=1,caption=ColorTranslator.ToWin32(top),foreground=ColorTranslator.ToWin32(text);
+ // Older Windows versions ignore unsupported attributes and keep the native frame.
+ DwmSetWindowAttribute(f.Handle,DarkMode,ref darkMode,sizeof(int));
+ DwmSetWindowAttribute(f.Handle,CaptionColor,ref caption,sizeof(int));
+ DwmSetWindowAttribute(f.Handle,TextColor,ref foreground,sizeof(int));
+ }
  public static void Init(Form f){
+ f.HandleCreated+=delegate{StyleCaption(f);};
+ if(f.IsHandleCreated)StyleCaption(f);
  f.HelpRequested+=delegate(object sender,HelpEventArgs e){e.Handled=true;About(f);};
  f.AutoScaleMode=AutoScaleMode.None;f.Font=normal;f.BackColor=bg;f.ForeColor=text;f.MinimumSize=new Size(970,720);f.StartPosition=FormStartPosition.CenterScreen;
  var a=Screen.PrimaryScreen.WorkingArea;f.ClientSize=new Size(Math.Min(1440,a.Width-34),Math.Min(948,a.Height-52));
