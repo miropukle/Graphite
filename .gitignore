@@ -1,0 +1,12 @@
+/build/
+**/Profiles/
+*.log
+*.bin
+*.lnk
+*.exe
+*.bak
+*.tmp
+*.ini
+ORCA.json
+Devices.txt
+.vs/
