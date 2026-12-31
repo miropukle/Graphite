@@ -38,6 +38,11 @@ static class UI {
  Fill(g,edge,193,21,1,25);T(g,device,normal,dim,211,0,w-775,67);
  Dot(g,online?green:orange,23,h-25,7);T(g,"MIDI",key,dim,40,h-44,44,44);Fill(g,edge,86,h-31,1,18);
  }
+
+ // The orange fill represents normalized MA feedback. The handle
+ // represents the physical position. These may differ before pickup
+ // or when the assigned range covers only part of the MA scale.
+ // Missing feedback must remain distinct from a known zero level.
  public static void Strip(Graphics g,Rectangle r,string label,string id,string name,int physical,int slider,bool valid,double lev,string value,int dir,bool hot){
  int x=r.X,z=r.Y,bw=r.Width,by=r.Bottom,pad=bw<110?7:12;
  UI.Round(g,r,hot?UI.run:UI.bar,hot?UI.rim:UI.line);
@@ -70,6 +75,10 @@ static class UI {
  bool detail=h>=70&&!String.IsNullOrWhiteSpace(cue);
  T(g,name,w<96?key:strong,active?warm:text,x+m,detail?y+22:y+h-Math.Min(30,h/2+1),w-m-4,Math.Min(24,h/2+1));
  if(detail)T(g,cue,tiny,dim,x+m,y+h-24,w-2*m,20);}
+
+ // The caller supplies a normalized display value. For relative
+ // controls the arc may indicate step size rather than a position;
+ // never use the rendered angle to calculate outgoing commands.
  public static void Knob(Graphics g,Rectangle r,string id,string label,string detail,bool picked,bool hot,double fraction){
  int x=r.X,y=r.Y,w=r.Width,h=r.Height;
  Round(g,r,picked?run:bar,picked?orange:edge,8);
@@ -114,6 +123,10 @@ class GraphCheck:CheckBox {
  public GraphCheck(){DoubleBuffered=true;}
  protected override void OnPaint(PaintEventArgs e){var g=e.Graphics;g.Clear(UI.side);g.SmoothingMode=SmoothingMode.AntiAlias;UI.T(g,Text,UI.normal,Enabled?UI.text:UI.dim,0,0,Width-42,Height);UI.Switch(g,Width-35,(Height-18)/2,Checked);if(Focused&&ShowFocusCues)ControlPaint.DrawFocusRectangle(g,ClientRectangle);}
 }
+
+// Preview the same smoothstep transition as Orca.DynamicStep.
+// This graph describes steady motion; it does not simulate the
+// input filter, pauses or direction reversals.
 class CurveView:Control{
  public GraphNumber Low,High,Gain,Step;
  public CurveView(){DoubleBuffered=true;}

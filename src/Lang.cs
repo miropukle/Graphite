@@ -6,6 +6,10 @@ using System.ComponentModel;
 using System.Globalization;
 using System.Threading;
 
+// Read the language independently of controller profiles. The
+// launcher can rebuild itself after a language change, before the
+// controller windows are created. CHECK selects its language from
+// the environment without requiring a saved user preference.
 static class Lang {
     static readonly string FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Graphite", "language.txt");
     public static bool Ru { get; private set; }
@@ -78,6 +82,10 @@ static class Lang {
     }
 #endif
 }
+
+// PropertyGrid needs a reversible mapping between enum values and
+// localized display text. Preserve the underlying values so changing
+// language never requires rewriting the saved MIDI assignments.
 public sealed class UiChoice : EnumConverter {
     public UiChoice(Type type) : base(type) {}
     public override object ConvertTo(ITypeDescriptorContext context, CultureInfo culture, object value, Type dest) {

@@ -25,6 +25,10 @@ partial class Deck<Slot>{
  protected T Field<T>(string text,T c) where T:Control{c.Tag=Title(text);return c;}
  protected GraphNumber Number(string text,int lo,int hi,int digits=0){return Field(text,Add(new GraphNumber{Minimum=lo,Maximum=hi,DecimalPlaces=digits,Increment=digits==0?1m:.1m}));}
  }
+
+ // Shared editor for both controllers. It produces an Orca Map as
+ // the intermediate representation. Window.EditFader translates it
+ // to the APC profile's route, curve, range and optional template.
  public class StripEditor:EditorBase {
  readonly bool apc;
  public ComboBox kind,attr,shape;
@@ -71,6 +75,10 @@ partial class Deck<Slot>{
  Row(cmd,k==11,true);Row(label,!apc&&k!=12,true);
  Row(lo,k!=12);Row(hi,k!=12);Row(curve,!apc&&k!=12);Row(shape,apc&&k!=12,true);Row(pickup,!apc&&k==0);Invalidate();
  }
+
+ // Recognize only templates the editor knows how to reconstruct.
+ // If the syntax does not match, keep the original text as a custom
+ // command instead of guessing its meaning from a partial match.
  public static string Describe(string s,out int k,out int n){
  n=1;k=11;
  if(s=="At {v}"){k=5;return Lang.T("Диммер","Dimmer");}
@@ -89,6 +97,9 @@ partial class Deck<Slot>{
  kind.SelectedIndex=k;num.Maximum=99999;num.Value=n;page.Value=b.Page;label.Text=b.Label;cmd.Text=k==11?b.Cmd:"";pickup.Checked=b.Pickup;
  lo.Value=b.Min;hi.Value=b.Max;curve.Value=(decimal)b.Curve;shape.SelectedIndex=shapeIndex;Arrange();loading=false;
  }
+
+ // The optional offset numbers a row from its leftmost control.
+ // Validate each generated mapping before the caller saves the row.
  public Map Read(int add=0){
  var b=source.Copy();int k=kind.SelectedIndex,n=(int)num.Value+add;
  b.Action=k==0||k==13?Act.Уровень:k==7?Act.SpeedMaster:k==8?Act.RateMaster:k==12?Act.Отключено:Act.Команда;
@@ -104,6 +115,10 @@ partial class Deck<Slot>{
  b.Validate(8);return b;
  }
  }
+
+ // Edit a copy of the mapping. Relative targets use step, direction
+ // and acceleration. Absolute targets map a MIDI position into limits.
+ // The editor hides fields that do not apply to the selected target.
  class DialEditor:EditorBase {
  static readonly string[] choices={Lang.T("Энкодер MA 1   •   текущая группа","MA encoder 1   •   active feature"),Lang.T("Энкодер MA 2   •   текущая группа","MA encoder 2   •   active feature"),Lang.T("Энкодер MA 3   •   текущая группа","MA encoder 3   •   active feature"),Lang.T("Энкодер MA 4   •   текущая группа","MA encoder 4   •   active feature"),Lang.T("Диммер","Dimmer"),Lang.T("Конкретный атрибут","Specific attribute"),Lang.T("Экзекьютор   •   относительный","Executor   •   relative"),Lang.T("Экзекьютор   •   абсолютный","Executor   •   absolute"),"Speed Master","Rate Master",Lang.T("Отключить","Disable"),Lang.T("Своя команда   •   вручную","Custom command   •   manual")};
  public ComboBox target,attribute,mode;

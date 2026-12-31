@@ -6,6 +6,10 @@ using System.Diagnostics;
 using System.ComponentModel;
 using System.Collections.Generic;
 using System.Linq;
+
+// Keys are stable command identifiers. Values are ordered Windows
+// virtual-key chords. Changing the UI language must not translate
+// the stored identifier or change the onPC shortcut mapping.
 public class ShortcutConverter:StringConverter {
  public static readonly SortedDictionary<string,ushort[]> Table=new SortedDictionary<string,ushort[]>(StringComparer.OrdinalIgnoreCase){
  {"0",new ushort[]{48}},
@@ -133,6 +137,10 @@ public class ShortcutConverter:StringConverter {
 partial class Deck<Slot>{
  public static partial class Orca{
  static INPUT KeyEvent(ushort key,bool up){var a=new INPUT();a.type=1;a.p.k.vk=key;a.p.k.flags=(up?2u:0u)|((key>=33&&key<=40||key==46||key==111)?1u:0u);return a;}
+
+ // Press modifiers before the final key, then unwind in reverse.
+ // LocalKey checks the foreground process and window again just
+ // before SendInput to reduce the risk of typing in another app.
  static INPUT[] KeysFor(string k){
  ushort[] chord;
  if(!ShortcutConverter.Table.TryGetValue(k,out chord))throw new ArgumentException(Lang.T("Выбери клавишу onPC из списка «При нажатии».","Choose an onPC key from the On press list."));

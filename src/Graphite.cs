@@ -21,6 +21,17 @@ using A=Deck<ASlot>;using B=Deck<BSlot>;
 [assembly: System.Reflection.AssemblyProduct("Graphite")]
 [assembly: System.Reflection.AssemblyTitle("Graphite — Control for grandMA2")]
 [assembly: System.Reflection.AssemblyVersion("2.13.0.0")]
+
+// Runtime ownership
+// Hub holds one grandMA2 Web Remote session and the shared TEST/LIVE
+// state. Each closed generic type Deck<ASlot> or Deck<BSlot> has its
+// own static APC state, including MIDI handles, profiles and pages.
+// Orca shares deck A's worker even when there is no APC window.
+//
+// The WinForms thread owns controls. The connection worker processes
+// queued actions, pumps MIDI events and polls MA. APC LED output and
+// Orca SysEx each have their own I/O path. Keep blocking device calls
+// out of WinMM callbacks and out of the MA input pump.
 class Hub{
  // Keep the shared mutex and device exclusion compatible with prior builds.
  internal static readonly string LegacyApp = String.Join("-", "MiR", "APC");
@@ -85,6 +96,11 @@ class Hub{
  public static void Step(int i){stage=i;}
  public static void Measure(int ms){lag=lag<0?ms:(3*lag+ms+2)/4;}
  public static void Retry(){reconnect=true;wake.Set();}
+
+ // Store the Web Remote login separately from exportable profiles.
+ // The digest is part of the MA login protocol and can be used to log in.
+ // Treat it as a credential. Windows protects the file for this user;
+ // the ws:// connection itself provides no transport encryption.
  public static string LinkPath=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Graphite","Connection.bin");
  public sealed class Link {
    public string ip="127.0.0.1",user="",secret="";
@@ -111,6 +127,10 @@ class Hub{
  }
  public static volatile Link link=new Link();
  public static bool configBroken;
+
+ // Assemble fragments until EndOfMessage. The wait loop can run Pump
+ // while a receive is outstanding. Do not start a second receive from
+ // the pump. Callers must account for page changes during this wait.
  public static D Read(int wait=3000,bool pumpInput=true){
    using(var ms=new MemoryStream())using(var timeout=new CancellationTokenSource(wait)){
      var buf=new byte[32768];
@@ -223,6 +243,10 @@ class Hub{
 #if CHECK
  public static List<string> sent=new List<string>();
 #endif
+
+ // CHECK uses simulated input and captured sends. Normal startup
+ // selects hardware before opening ports. In ORCA-only mode the Orca
+ // panel owns the message loop and closing it initiates shutdown.
  [STAThread]static int Main(string[] args){
  Application.EnableVisualStyles();Lang.Apply();
 #if CHECK
@@ -294,6 +318,12 @@ partial class Deck<Slot>:Hub {
 
  static volatile int rateIn,rateOut,gap=16;
  static long nextProbe,nextMetric;
+
+ // One pending value per physical APC fader. New samples replace
+ // unsent positions. An endpoint can go out immediately; otherwise
+ // Flush adjusts the interval for recent activity and MA latency.
+ // If two lanes address the same Exec or Speed Master, discard the
+ // older pending write. Arbitrary command templates have no unique ID.
  static int incoming,outgoing,revision;
  sealed class FaderStream {
    sealed class Lane {public int value=-1,sent=-1;public long input=-1000,output=-1000;}
@@ -339,12 +369,18 @@ partial class Deck<Slot>:Hub {
    if(cfg.linkPages){if(p!=bp)f=p;else p=f;}if(p==bp&&f==fp)return;ReleasePages(p,f);if(f!=fp){stream.Reset();ResetPick();synced=-1;}
    bp=p;fp=f;revision++;Save();if(syncPages)Mirror(p,f);
  }
+
+ // Capture the connection generation before crossing threads. An edit
+ // queued for a dead session must not run after automatic reconnection.
  static void Post(Action a){
    int id=Volatile.Read(ref connectionId);
    if(!connected)return;
    actions.Enqueue(delegate{if(id==connectionId && connected)a();});wake.Set();
  }
  
+ // Both panels share one show-control gate. Release held actions and clear
+ // pending input before changing modes. TEST still polls MA and allows
+ // local navigation and Orca hardware centering.
  static void SetLive(bool enable){if(useOrca)A.Orca.Reset(true);if(dual)Deck<BSlot>.Arm();Deck<ASlot>.Arm();live=enable;last=live?Lang.T("Управление включено","Control enabled"):Lang.T("Без команд в MA2","No commands sent to MA2");}
  public static void Arm(){ResetPick();
    Release();ClearInput();incoming=outgoing=rateIn=rateOut=0;nextMetric=mono.ElapsedMilliseconds+1000;
@@ -375,6 +411,10 @@ partial class Deck<Slot>:Hub {
  int r=rgb>>16,g=(rgb>>8)&255,b=rgb&255;
  int peak=Math.Max(r,Math.Max(g,b)),power=((a.run&&(mode!=1||high)?runPct:idlePct)*255+50)/100;
  return ((r*power+peak/2)/peak<<16)|((g*power+peak/2)/peak<<8)|(b*power+peak/2)/peak;}
+
+ // Akai RGB SysEx only. One message paints an inclusive interval
+ // of pad notes. Split each 8-bit component into two 7-bit data bytes.
+ // The Orca encoder transport in Center.cs uses a different protocol.
  static byte[] Packet(int start,int end,int rgb){
  byte[] msg={240,71,127,79,36,0,8,(byte)start,(byte)end,0,0,0,0,0,0,247};
  for(int i=0;i<3;i++){int v=(rgb>>(16-i*8))&255;msg[9+i*2]=(byte)(v>>7);msg[10+i*2]=(byte)(v&127);}return msg;}
@@ -401,6 +441,10 @@ partial class Deck<Slot>:Hub {
  public static readonly AutoResetEvent ledWake=new AutoResetEvent(false);
  static volatile int[] latest;
  public static Thread leds;
+
+ // Build the entire desired LED frame, then hand it to the output
+ // thread. Zero marks an unused entry; adding one makes actual black
+ // representable. Pickup hints temporarily override executor colors.
  static void Publish(){
    int[] frame=new int[128];
    bool high=(Environment.TickCount&int.MaxValue)%800<400;
@@ -481,6 +525,10 @@ partial class Deck<Slot>:Hub {
    if(useApc)foreach(var b in cfg.keys)if(b!=null&&(b.type==Kind.Executor||b.type==Kind.Pause)&&b.num<=90)max=Math.Max(max,b.num);
    return ((max+14)/15)*15;
  }
+
+ // UI pages and executor numbers are one-based. The Web Remote page
+ // index and iExec are zero-based. The fader view starts at index 0,
+ // the button view at 100. Combined executors can span several slots.
  static int Poll(bool pads,int page,int size){
  Send(new{requestType="playbacks",startIndex=new[]{pads?100:0},itemsCount=new[]{size},pageIndex=page-1,itemsType=new[]{pads?3:2},view=pads?3:2,execButtonViewMode=pads?2:1,buttonsViewMode=0,session,maxRequests=1});
  D a=null;
@@ -530,6 +578,12 @@ partial class Deck<Slot>:Hub {
  static int[] prev=new int[128];
  static int offset=6;
  static bool follow=true;
+
+ // Stored fader routes: -1 follows the bank (or a legacy F9 override),
+ // 0..89 select Exec 1..90, 90..104 select Speed Master 1..15,
+ // 105 uses a template, 106 disables the lane. Shift uses cfg.alt.
+ // An upper limit of zero can be intentional when the minimum is
+ // negative. Older profiles also use zero for an unspecified limit.
  static int MainRoute(int j){int d=cfg.route[j];return d<0?(j==8&&!follow?target:offset+j):d;}
  static int Fader(int j){return layer?89+cfg.alt[j]:MainRoute(j);}
  static int Ceiling(int j){return layer?limit:cfg.maxima[j]!=0||cfg.minima[j]<0?cfg.maxima[j]:MainRoute(j)<90?100:j==8&&!follow?limit:240;}
@@ -560,6 +614,12 @@ partial class Deck<Slot>:Hub {
  double d=v/127.0;switch(cfg.curve[j]){case 1:return d*d;case 2:return Math.Sqrt(d);case 3:return d*d*(3-2*d);default:return d;}}
  static int Scaled(int j,int v){return (int)Math.Round(Level(j,v)*127);}
  static double ExecLevel(int j,int v){return (Floor(j)+(Ceiling(j)-Floor(j))*Scaled(j,v)/127.0)/100.0;}
+
+ // Pickup compares the transformed position to MA feedback in the
+ // same normalized units. A narrowed range clamps the pickup target
+ // to the nearest reachable endpoint. Accept either a close sample
+ // or a crossing so fast movement cannot skip the pickup point.
+ // Direct masters and commands lack this feedback and bypass pickup.
  static bool Move(int j,int v,long now){
  int old=pos[j],dest=Fader(j);pos[j]=v;
  if(!live||dest==106)return false;
@@ -578,6 +638,11 @@ partial class Deck<Slot>:Hub {
  static Dictionary<int,Item[]> extra=new Dictionary<int,Item[]>();
  static int PageKey(int p,bool pad){return p*2+(pad?1:0);}
  static int SevenNumber(int n){return cfg.continuous?101+(7-n/8)*8+n%8:Pad(n)+1;}
+
+ // Custom bindings win over the layout. The second bank of 128 slots
+ // holds Shift assignments. The physical matrix starts at the bottom,
+ // whereas the first MA row is displayed at the top. In the shorter
+ // layouts the lowest rows provide B2 and optionally B3 instead.
  static Binding Bind(int n,bool alt){
  var b=cfg.keys[n+(alt?128:0)];
  if(b!=null&&b.type!=Kind.Стандарт)return b;
@@ -624,6 +689,11 @@ partial class Deck<Slot>:Hub {
  if(b.type==Kind.Executor){Send(new{requestType="playbacks_userInput",cmdline="",execIndex=b.num-1,pageIndex=Pg(b)-1,buttonId=b.key-1,pressed=down,released=!down,type=0,session,maxRequests=0});return;}
  string cmd=down?Command(b):b.type==Kind.Команда?b.up:"";
  if(cmd!="")Send(new{command=cmd,session,requestType="command",maxRequests=0});}
+
+ // Dispatch releases using the binding retained at press time, even
+ // if the user has since changed the Shift layer. Page navigation
+ // is local and also works in TEST. ReleasePages handles held Exec
+ // buttons that follow the page being left before bp or fp changes.
  static void Key(int n,bool down){
  if(!down){pressed[n]=false;Binding old;if(presses.TryGetValue(n,out old)){presses.Remove(n);held.Remove(n);Dispatch(old,false);}return;}
  if(pressed[n])return;
@@ -647,6 +717,11 @@ partial class Deck<Slot>:Hub {
  static void Release(){
  foreach(int n in held.ToArray())Key(n,false);
  Array.Clear(pressed,0,128);shiftDown=false;Layer(false);}
+
+ // APC note ranges: matrix 0..63, lower buttons 100..107, side keys
+ // 112..119 and Shift 122. CC 48..56 are the nine faders. With the
+ // second layer enabled, a Shift tap can still trigger its own key;
+ // another control or the hold timeout activates the alternate layer.
  static void Midi(int raw){
  int mode=raw&240,n=(raw>>8)&127,v=(raw>>16)&127;
  long now=mono.ElapsedMilliseconds;
@@ -728,6 +803,10 @@ partial class Deck<Slot>:Hub {
  static string PathFor(string n){
  if(String.IsNullOrWhiteSpace(n)||!System.Text.RegularExpressions.Regex.IsMatch(n,@"^[\p{L}\p{N}_ -]{1,48}$"))throw new FormatException(Lang.T("Имя профиля — буквы, цифры, пробел, дефис или подчёркивание.","Use letters, digits, spaces, hyphens or underscores for the profile name."));
  return Path.Combine(folder,n+".json");}
+
+ // Validate before replacing a profile. Serialize to a sibling file
+ // so the previous JSON stays intact until the replacement succeeds.
+ // Keep enum ordinals stable: saved bindings use numeric values.
  static void WriteProfile(string name,Profile x){
  string path=PathFor(name);x.Validate();var data=new JavaScriptSerializer().Serialize(x);
  File.WriteAllText(path+".tmp",data);
@@ -800,6 +879,11 @@ partial class Deck<Slot>:Hub {
      input=IntPtr.Zero;InputOp("");
    }
  }
+
+ // A poll may pump input and change revision. Discard its stale
+ // snapshot instead of showing the old page under the new labels.
+ // Poll the primary pages every cycle and rotate through additional
+ // pinned pages one at a time to bound traffic on the shared socket.
  public static void RefreshData(){
    int rev=revision;
    if(!useApc)Orca.SelectPollingPages();
@@ -826,6 +910,11 @@ partial class Deck<Slot>:Hub {
    }
    if(!second&&useOrca)Orca.FeedbackNow();if(useApc)Publish();
  }
+
+ // A fresh connection starts in TEST. Publish connected only after
+ // the first playback refresh. A refused login waits for manual retry;
+ // transient failures use a bounded delay. On teardown release held
+ // controls while the WebSocket is still available, then close ports.
  static void Run(){
    int failures=0;
    while(!done){

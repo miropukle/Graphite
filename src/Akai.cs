@@ -5,6 +5,10 @@ using System.Drawing;
 using System.Windows.Forms;
 using System.Linq;
 partial class Deck<Slot>{
+ // The action dropdown is ordered for operators, independently of
+ // the numeric Kind values already stored in existing profiles.
+ // Translate through types in both directions. Reordering the menu
+ // requires moving its labels and type entries together.
  sealed class ButtonEditor:Orca.EditorBase{
  static readonly Kind[] types={Kind.Следующая,Kind.Предыдущая,Kind.Страница,Kind.Executor,Kind.Pause,Kind.Macro,Kind.Sequence,Kind.Learn,Kind.SpeedMaster,Kind.RateMaster,Kind.Профиль,Kind.Blackout,Kind.Команда,Kind.Отключено,Kind.Стандарт};
  public ComboBox action,scope;
@@ -84,6 +88,10 @@ partial class Deck<Slot>{
  Assert(!apply.Bounds.IntersectsWith(touch.Bounds),"toolbar");
  ((GraphNumber)pads).Verify();((GraphNumber)fades).Verify();}
 #endif
+
+ // Store the exact painted rectangle under its MIDI note number.
+ // Mouse editing, simulated presses and tooltips all use these zones,
+ // including the smaller side keys and the Shift layer.
  void DrawKey(Graphics g,int n,Rectangle r,bool center){
  var b=Bind(n,AltView);var item=Feedback(n,b);bool on=item.run||pressed[n],page=Navigation(b.type);
  zones[n]=r;bool ex=b.type==Kind.Executor;
@@ -96,6 +104,10 @@ partial class Deck<Slot>{
  UI.Tile(g,r,page?"":id,title,fn,on,page&&on,!item.used&&!on,center,item.cue);
  if(cfg.ma&&item.used&&r.Height>40&&!page){int rgb=RGB(item,0,true);if(rgb!=0)UI.Dot(g,C(rgb.ToString("X6")),r.Right-13,r.Bottom-12,6);}
  }
+
+ // Build geometry from the current client area each time. Compact
+ // mode keeps the full 8x8 note matrix but omits the physical faders
+ // and their separate lower row. CheckGrid checks bounds and overlap.
  protected override void OnPaint(PaintEventArgs e){
  base.OnPaint(e);var g=e.Graphics;zones.Clear();int w=ClientSize.Width,h=ClientSize.Height;
  UI.Header(g,w,h,false,connected,"");

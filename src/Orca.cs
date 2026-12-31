@@ -60,8 +60,17 @@ partial class Deck<Slot>{
  if(i>=64&&Analog()&&End!=EndMode.Оставить)throw new Exception(Lang.T("У боковой кнопки нет отпускания. Выбери Оставить.","Side buttons have no release event. Choose Hold."));
  }
  }
+
+ // Internal indices across mapO, holds, levels and fb:
+ //   0..7 knobs, 8..15 faders, 16..63 pads, 64..69 transport keys.
+ // cc packs knobs, faders and transport keys consecutively. Pads use
+ // notes instead. Only the six observed transport CCs are mapped.
  static int[] cc={7,74,71,76,77,93,73,75,114,18,19,16,17,91,79,72,2,4,5,6,1,3};
  static string[] side={"▶","▶▶","◀◀","●","■","⟳"};
+
+ // The UI counts rows from the top. Each hardware half is four pads
+ // wide, with the right half 32 notes higher. Top left = 64, bottom
+ // left = 44, bottom right = 79. Do not treat this as a linear 8x6 map.
  static int Note(int i){int p=i-16;return 64-p/8*4+p%4+(p%8>=4?32:0);}
  static string Id(int i){return i<8?"R"+(i+1):i<16?"F"+(i-7):i<64?"P"+(i-15):side[i-64];}
  static Map[] Default(){
@@ -81,9 +90,16 @@ partial class Deck<Slot>{
  return a;}
  static volatile Map[] mapO=Default();
  static string fileO=Path.Combine(root,"ORCA.json");
+
+ // An explicit page pins an assignment. Page zero follows Orca's own
+ // button page for Exec 101..190 or its fader page for Exec 1..90.
  static int Page(Map b){return b.Page!=0?b.Page:b.Num>100?Buttons:Sliders;}
  static bool Exec(Map b){return b.Action==Act.Кнопка||b.Action==Act.Уровень||b.Action==Act.ЭнкодерExec;}
  public static int CountFaders(){return mapO.Where(b=>Exec(b)&&b.Num<=90&&Page(b)==fp).Select(b=>b.Num).DefaultIfEmpty(0).Max();}
+
+ // Share the primary MA playback snapshot when possible. Request
+ // other (page, executor type) pairs through the same Web Remote
+ // session. Missing feedback must stay unknown until a poll succeeds.
  public static void Pages(HashSet<int> pages){foreach(var b in mapO)if(Exec(b)&&Page(b)!=(b.Num>100?bp:fp))pages.Add(PageKey(Page(b),b.Num>100));}
  static Item Info(Map b){
  if(!Exec(b))return null;
@@ -109,6 +125,11 @@ partial class Deck<Slot>{
  struct MidiSample {public int Epoch,Raw;public long At;}
  static ConcurrentQueue<MidiSample> inputQ=new ConcurrentQueue<MidiSample>();
  static IntPtr handle;
+
+ // WinMM callback: 964 = MIM_LONGDATA (SysEx header), 963 = MIM_DATA
+ // (packed short message). SysEx replies are needed even before MA login
+ // and during shutdown. Time-stamp short messages at receipt so a slow
+ // network poll does not turn a steady rotation into a burst.
  static Callback callback=delegate(IntPtr h,int m,IntPtr u,IntPtr d,IntPtr t){
  if(m==964&&h==handle){rx.Enqueue(d);signal.Set();return;}
  if(m==963&&h==handle&&connected){inputQ.Enqueue(new MidiSample{Epoch=Volatile.Read(ref epoch),Raw=(int)d.ToInt64(),At=mono.ElapsedMilliseconds});wake.Set();}};
@@ -118,6 +139,9 @@ partial class Deck<Slot>{
  IntPtr buf=Marshal.AllocHGlobal(128);try{
  for(int i=0;i<midiInGetNumDevs();i++)if(midiInGetDevCapsW(i,buf,76)==0&&Marshal.PtrToStringUni(IntPtr.Add(buf,8))=="ORCA PAD 48")return i;
  return -1;}finally{Marshal.FreeHGlobal(buf);}}
+
+ // Restore must run before stopping input: it uses the same RX buffers
+ // to verify preset fields and read back the original counter values.
  static void ClosePort(){var h=handle;if(h!=IntPtr.Zero)Restore();handle=IntPtr.Zero;if(h!=IntPtr.Zero){midiInStop(h);DisposeRx(h);midiInClose(h);lost=true;wake.Set();}}
  static void Listen(){
  try{while(!done){
@@ -134,6 +158,10 @@ partial class Deck<Slot>{
  var b=m[i];var x=data[i]=Info(b);
  if(i<16&&picked[i]&&x!=null&&x.valid&&mono.ElapsedMilliseconds-wrote[i]>550&&Math.Abs(x.level-ScaledO(b,levels[i])/100.0)>.024){picked[i]=false;lastV[i]=-1;}
  }fb=data;}
+
+ // Apply the response curve to the normalized MIDI position, then
+ // interpolate in target units. Limits can both be negative. Commands
+ // can also request the unscaled input through the {raw} placeholder.
  static double ScaledO(Map b,int v){return b.Min+(b.Max-b.Min)*Math.Pow(Math.Max(0,v)/127.0,b.Curve);}
  static void TextCmd(string s){if(!String.IsNullOrWhiteSpace(s))Send(new{command=s,session,requestType="command",maxRequests=0});}
  static void WriteValue(Map b,int v){
@@ -151,6 +179,11 @@ partial class Deck<Slot>{
  static int[] shownStep=new int[8],direction=new int[8];
  static long[] lastTick=new long[8],lastExec=new long[8];
  static double[] rate=new double[8],targetLevel=new double[8];
+
+ // Estimate steps per second from the magnitude of the signed CC
+ // delta. Reversals and pauses of 300 ms or more start at base speed.
+ // Smooth fast samples, then use smoothstep between Slow and Fast.
+ // The return value is hundredths per step, capped at 25.00.
  static int DynamicStep(int i,Map b,int d,long now){
  long dt=now-lastTick[i];int sign=Math.Sign(d);
  if(!autoSpeed||!b.Accel||direction[i]!=sign||dt>=300||dt<0)rate[i]=0;
@@ -160,6 +193,10 @@ partial class Deck<Slot>{
  lastTick[i]=now;direction[i]=sign;
  double t=Math.Max(0,Math.Min(1,(rate[i]-b.Slow)/(b.Fast-b.Slow)));
  return shownStep[i]=Math.Min(2500,(int)Math.Round(Step100(b)*(1+(b.Boost-1)*t*t*(3-2*t))));}
+
+ // A small burst can outpace MA feedback. For 350 ms build on the
+ // last target rather than applying every delta to the same stale
+ // level. One hundredth of a percent is 1/10000 in playback units.
  static void RelativeExec(int i,Map b,int amount,long time){
  var current=Info(b);
  if(!Ok(current)){lastExec[i]=0;msg=Id(i)+Lang.T(" • нет уровня MA"," • no MA level");return;}
@@ -168,6 +205,10 @@ partial class Deck<Slot>{
  targetLevel[i]=f;lastExec[i]=time;
  Send(new{requestType="playbacks_userInput",execIndex=b.Num-1,pageIndex=Page(b)-1,faderValue=f,type=1,session,maxRequests=0});}
  static Map[] lastMap=new Map[8];
+
+ // MA command syntax distinguishes a relative "At - 5" from an
+ // absolute "At -5". Format numbers independently of the UI locale.
+ // $feature is evaluated by MA when the command reaches the console.
  static string WheelCmd(Map b,int v){
  string target=b.Action==Act.Диммер?"":b.Action==Act.АтрибутMA?"Attribute \""+b.AttributeName+"\" ":b.Action==Act.ЭнкодерExec?"Exec "+Page(b)+"."+b.Num+" ":"Feature $feature."+b.Num+" ";
  double value=b.Relative?Math.Abs(v)/100.0:ScaledO(b,b.Reverse?127-v:v);
@@ -184,6 +225,10 @@ partial class Deck<Slot>{
  case Act.КнопкиВперёд:case Act.КнопкиНазад:ChangeOrca(Math.Max(1,Math.Min(9999,Buttons+(b.Action==Act.КнопкиВперёд?1:-1))),Sliders);break;
  case Act.ФейдерыВперёд:case Act.ФейдерыНазад:ChangeOrca(Buttons,Math.Max(1,Math.Min(9999,Sliders+(b.Action==Act.ФейдерыВперёд?1:-1))));break;
  }}
+
+ // Use the assignment captured at press time. In Hold mode flush
+ // any pending level before release. Restore uses the saved normalized
+ // level in units of 1/100000, not a MIDI velocity.
  static void Up(int i){
  var b=holds[i];holds[i]=null;down[i]=false;
  if(b==null)return;
@@ -193,11 +238,20 @@ partial class Deck<Slot>{
  if(b.End==EndMode.Вернуть)Send(new{requestType="playbacks_userInput",execIndex=b.Num-1,pageIndex=Page(b)-1,faderValue=saved[i]/100000.0,type=1,session,maxRequests=0});
  if(b.End==EndMode.Ноль){var z=b.Copy();z.Min=0;WriteValue(z,0);}
  if(b.Action==Act.Команда)TextCmd(b.Up);}
+
+ // Changing mode or page invalidates queued input. Advance epoch
+ // before draining so late samples from a previous state can be
+ // recognized. With send=true finish outstanding actions first.
  public static void Reset(bool send){
  Array.Clear(lastExec,0,8);Array.Clear(direction,0,8);Array.Clear(shownStep,0,8);Array.Clear(delta,0,8);Array.Clear(lastMap,0,8);Interlocked.Increment(ref epoch);
  for(int i=0;i<70;i++){if(send)Up(i);holds[i]=null;down[i]=picked[i]=false;levels[i]=pendingV[i]=lastV[i]=-1;}
  MidiSample v;while(inputQ.TryDequeue(out v)){}lastBP=-1;}
  static bool Ok(Item x){return x!=null&&x.valid&&x.level>=0&&x.level<=1;}
+
+ // For relative knobs, Baseline accounts for the discontinuity caused
+ // by SysEx recentering (Center.cs). Absolute controls bypass it.
+ // The first sample after a mapping change establishes a reference.
+ // Page actions remain usable in TEST; show output requires LIVE.
  static void Event(int i,int v,int mode,long time){
  var b=mapO[i];int old=levels[i];levels[i]=v;when[i]=time;latestId=i;Diagnostic(i,mode,v);
  msg=Id(i)+"  •  "+(mode==160?"Poly AT":mode==208?"Channel AT":mode==128?"Off":i>=16&&i<64?"Velocity":"CC")+"  "+v;
@@ -240,6 +294,12 @@ partial class Deck<Slot>{
  int val=b.Touch==Feel.Фиксировано||i>=64?127:v;
  WriteValue(b,val);lastV[i]=val;wrote[i]=time;}
  if(i>=64)Up(i);}
+
+ // WinMM packs status in the low byte, then data bytes 1 and 2.
+ // Channel nibbles are zero-based: CCs on channel 1, pads on 10.
+ // Channel pressure (D0) has one value shared by all held pads.
+ // Poly pressure (A0) addresses one held note. A zero-velocity Note On
+ // is a release, not a new strike.
  static void Parse(int raw,long time){
  int m=raw&240,ch=raw&15,k=raw>>8&127,v=raw>>16&127;
  if(m==176&&ch==0){int i=Array.IndexOf(cc,k);if(i>=0&&(i<16||v>0))Event(i<16?i:i+48,v,176,time);return;}
@@ -248,6 +308,10 @@ partial class Deck<Slot>{
  if(m==144&&v==0)m=128;
  if(m!=144&&m!=128&&m!=160)return;
  for(int i=16;i<64;i++)if(Note(i)==k){if(m!=160||down[i])Event(i,v,m,time);return;}}
+
+ // Limit work per pass to keep socket traffic responsive. Relative
+ // knobs accumulate signed motion; absolute controls keep the latest
+ // sample. A pending value of -1 means empty, since MIDI zero is valid.
  public static int PumpInput(long time){
  if(lost){lost=false;Reset(true);msg=Lang.T("ORCA • повторное подключение","ORCA • reconnecting");}
  MidiSample x;for(int n=0;n<512&&inputQ.TryDequeue(out x);n++)if(x.Epoch==epoch)Parse(x.Raw,x.At);
@@ -275,6 +339,10 @@ partial class Deck<Slot>{
  static int Sliders{get{return layoutO==null?fp:layoutO.faders;}}
  static int ModeO{get{return layoutO==null?0:layoutO.mode;}}
  static readonly string[] grids={Lang.T("Своя","Custom"),"8 × 6","8 × 5  +  B1","8 × 4  +  B1, B2"};
+
+ // For 8x5 the last row is B1. For 8x4 the last two are B2 then B1.
+ // Follow the actual fader assignment including its pinned page.
+ // A master or command has no executor buttons to inherit.
  static Map LayoutKey(LayoutData l,int i){
  if(l==null||l.mode==0||i<16||i>=64)return Default()[i];
  int j=i-16,row=j/8,col=j%8;
@@ -282,6 +350,10 @@ partial class Deck<Slot>{
  var f=l.original[8+col];
  return f.Action==Act.Уровень?new Map{Action=Act.Кнопка,Page=f.Page,Num=f.Num,Key=6-row}:new Map{Action=Act.Отключено};
  }
+
+ // The original map holds all 70 controls. Each generated grid owns
+ // 48 optional overrides. A null slot inherits the computed default,
+ // so a later fader edit also updates its unmodified B buttons.
  static Map[] Compose(LayoutData l){
  if(l.buttons<1||l.buttons>9999||l.faders<1||l.faders>9999||l.mode<0||l.mode>3||l.columns<0||l.columns>1||l.original.Length!=70||l.edits.Length!=3)throw new FormatException(Lang.T("Сетка Orca","Orca layout"));
  for(int i=0;i<70;i++)l.original[i].Validate(i);
@@ -291,6 +363,10 @@ partial class Deck<Slot>{
  return m;}
  static LayoutData CopyLayout(){
  var l=layoutO;return new LayoutData{mode=l.mode,columns=l.columns,buttons=l.buttons,faders=l.faders,original=(Map[])l.original.Clone(),edits=l.edits.Select(a=>(Map[])a.Clone()).ToArray()};}
+
+ // Validate the complete candidate and replace the file before
+ // publishing the new map. A page switch releases held controls
+ // against the previous mapping. revision invalidates in-flight polls.
  static void Persist(LayoutData l,bool release){
  var m=Compose(l);
  File.WriteAllText(fileO+".tmp",new JavaScriptSerializer().Serialize(l));
@@ -315,6 +391,10 @@ partial class Deck<Slot>{
  public static bool OutputReady{get{return tx!=IntPtr.Zero;}}
  public static string PortStatus{get{return port;}}
  public static void SelectPollingPages(){bp=Buttons;fp=Sliders;}
+
+ // Read both the original flat array and the layout-aware format.
+ // Migrate only after validation. If loading fails, keep the user's
+ // file in place rather than overwriting it with defaults.
  public static Form Begin(){
  try{if(File.Exists(fileO)){var text=File.ReadAllText(fileO);var l=Decode(text);if(text.TrimStart().StartsWith("["))Persist(l,false);else{mapO=Compose(l);layoutO=l;}}else Persist(new LayoutData{buttons=bp,faders=fp,original=mapO},false);}
  catch(Exception e){bad=true;MessageBox.Show(Lang.T("ORCA отключена. Проверь ORCA.json. ","ORCA disabled. Check ORCA.json. ")+e.Message);return null;}
